@@ -166,14 +166,29 @@
         probability: finite(period.probabilityOfPrecipitation?.value) ?? 0
       }))
       .filter((period) => Number.isFinite(period.startMs) && Number.isFinite(period.endMs) && period.endMs > period.startMs);
-    const byDate = new Map();
-    (dailyJson?.properties?.periods || []).forEach((period) => {
+    function temperatureInDisplayUnit(period) {
       const raw = finite(period?.temperature);
-      if (raw === null) return;
-      const sourceUnit = String(period.temperatureUnit || "F").toUpperCase();
-      const temperature = options.unit === "celsius"
+      const sourceUnit = String(period?.temperatureUnit || "").toUpperCase();
+      if (raw === null || !["F", "C"].includes(sourceUnit)) return null;
+      return options.unit === "celsius"
         ? sourceUnit === "C" ? raw : (raw - 32) * 5 / 9
         : sourceUnit === "C" ? raw * 9 / 5 + 32 : raw;
+    }
+    // Thunder evidence is a sparse subset. Temperatures need all valid hours,
+    // including clear and snowy periods, with their explicit UTC offsets.
+    const hourlyTemperatures = [];
+    for (const period of hourlyJson?.properties?.periods || []) {
+      const temperature = temperatureInDisplayUnit(period);
+      const atMs = Date.parse(period?.startTime);
+      if (temperature === null || !Number.isFinite(atMs) ||
+          !/(?:Z|[+-]\d\d:\d\d)$/.test(period.startTime) ||
+          Date.parse(period.endTime) - atMs !== 3600000) continue;
+      hourlyTemperatures.push({ atMs, temperature });
+    }
+    const byDate = new Map();
+    (dailyJson?.properties?.periods || []).forEach((period) => {
+      const temperature = temperatureInDisplayUnit(period);
+      if (temperature === null) return;
       const date = String(period.isDaytime ? period.startTime || "" : period.endTime || "").slice(0, 10);
       if (!date) return;
       const entry = byDate.get(date) || { date, high: null, low: null };
@@ -184,7 +199,7 @@
     return {
       placeId: String(options.placeId || ""),
       checkedAt: finite(options.checkedAt) ?? Date.now(),
-      periods,
+      periods, hourlyTemperatures,
       daily: [...byDate.values()]
     };
   }
@@ -208,31 +223,32 @@
     const parse = options.parseTimestamp || parseTimestamp;
     const nowMs = finite(options.nowMs) ?? Date.now();
     const guidance = options.guidance;
-    if (guidance?.status === "ready") {
-      // Index once for a bounded 14-day timeline, rather than repeatedly walking
-      // every model's full hourly array for each forecast hour.
-      const modelMaps = (guidance.sources || []).map((source) => {
-        const values = new Map();
-        (source.hours || []).forEach((hour) => {
-          const atMs = Number(hour.atMs);
-          // Preserve the original first-match behavior if a source repeats an
-          // hourly timestamp (for example around a local clock transition).
-          if (!values.has(atMs)) values.set(atMs, finite(hour.temperature));
-        });
-        return values;
-      });
-      times.forEach((time, index) => {
-        const atMs = parse(time, data);
-        if (!Number.isFinite(atMs) || atMs <= nowMs) return;
-        const values = modelMaps.map((model) => model.get(atMs)).map(finite).filter((value) => value !== null);
-        const raw = finite(baseline.hourlyTemperature[index]);
-        if (values.length < 2 || raw === null) return;
-        const consensus = medianTemperature(values);
-        data.hourly.temperature_2m[index] = consensus;
-        const apparent = finite(baseline.hourlyApparent[index]);
-        if (apparent !== null) data.hourly.apparent_temperature[index] = apparent + consensus - raw;
-      });
-    }
+    // Daily NWS highs describe a daytime period and overnight lows often
+    // span two dates. Neither can safely shift a whole civil day's curve.
+    // Prefer an exact NWS hourly match, then independent model consensus.
+    const official = new Map((options.nwsHourly || []).map(hour => [hour.atMs, finite(hour.temperature)]));
+    const modelMaps = (guidance?.status === "ready" ? guidance.sources || [] : []).map(source => {
+      const values = new Map();
+      for (const hour of source.hours || []) {
+        const atMs = Number(hour.atMs);
+        if (!values.has(atMs)) values.set(atMs, finite(hour.temperature));
+      }
+      return values;
+    });
+    times.forEach((time, index) => {
+      const atMs = parse(time, data);
+      const raw = finite(baseline.hourlyTemperature[index]);
+      if (raw === null || !Number.isFinite(atMs) || atMs <= nowMs) return;
+      let forecast = official.get(atMs);
+      if (forecast == null) {
+        const values = modelMaps.map(model => model.get(atMs)).filter(Number.isFinite);
+        if (values.length < 2) return;
+        forecast = medianTemperature(values);
+      }
+      data.hourly.temperature_2m[index] = forecast;
+      const apparent = finite(baseline.hourlyApparent[index]);
+      if (apparent !== null) data.hourly.apparent_temperature[index] = apparent + forecast - raw;
+    });
 
     const indicesByDate = new Map();
     times.forEach((time, index) => {
@@ -247,31 +263,9 @@
       const nws = (options.nwsDaily || []).find((item) => item.date === date);
       const temperatures = indices.map((index) => finite(data.hourly.temperature_2m[index])).filter((value) => value !== null);
       if (!temperatures.length) return;
-      const sourceLow = Math.min(...temperatures);
-      const sourceHigh = Math.max(...temperatures);
-      const targetLow = finite(nws?.low);
-      const targetHigh = finite(nws?.high);
-      if (targetLow !== null || targetHigh !== null) {
-        indices.forEach((index) => {
-          const value = finite(data.hourly.temperature_2m[index]);
-          if (value === null) return;
-          let adjusted = value;
-          if (targetLow !== null && targetHigh !== null && sourceHigh - sourceLow >= 1) {
-            adjusted = targetLow + (value - sourceLow) * (targetHigh - targetLow) / (sourceHigh - sourceLow);
-          } else if (targetHigh !== null) {
-            adjusted = value + targetHigh - sourceHigh;
-          } else if (targetLow !== null) {
-            adjusted = value + targetLow - sourceLow;
-          }
-          data.hourly.temperature_2m[index] = adjusted;
-          const apparent = finite(data.hourly.apparent_temperature?.[index]);
-          if (apparent !== null) data.hourly.apparent_temperature[index] = apparent + adjusted - value;
-        });
-      }
-      const adjusted = indices.map((index) => finite(data.hourly.temperature_2m[index])).filter((value) => value !== null);
       const apparent = indices.map((index) => finite(data.hourly.apparent_temperature?.[index])).filter((value) => value !== null);
-      data.daily.temperature_2m_max[dayIndex] = targetHigh ?? Math.max(...adjusted);
-      data.daily.temperature_2m_min[dayIndex] = targetLow ?? Math.min(...adjusted);
+      data.daily.temperature_2m_max[dayIndex] = finite(nws?.high) ?? Math.max(...temperatures);
+      data.daily.temperature_2m_min[dayIndex] = finite(nws?.low) ?? Math.min(...temperatures);
       if (apparent.length) {
         if (!Array.isArray(data.daily.apparent_temperature_max)) data.daily.apparent_temperature_max = [];
         if (!Array.isArray(data.daily.apparent_temperature_min)) data.daily.apparent_temperature_min = [];

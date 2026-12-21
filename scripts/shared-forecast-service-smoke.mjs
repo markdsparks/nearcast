@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { buildSharedForecast, handleSharedForecastRequest, fetchPrimaryForecast } from "../workers/shared-forecast-service.mjs";
+import { stationSky, infraredTile } from "../workers/sky-evidence.mjs";
 
 const nowMs = Date.parse("2026-09-07T10:30:00-05:00");
 let attempts = 0;
@@ -37,13 +38,17 @@ const fetcher = async input => {
   let body;
   if (url.hostname === "api.open-meteo.com") body = url.searchParams.has("models") ? guidance() : base();
   else if (url.pathname.startsWith("/points/")) body = { properties: { forecastHourly: "https://api.weather.gov/hourly", forecast: "https://api.weather.gov/daily" } };
-  else if (url.pathname === "/hourly") body = { properties: { periods: [{ startTime: "2026-09-07T10:00:00-05:00", endTime: "2026-09-07T12:00:00-05:00", shortForecast: "Slight chance thunderstorms", probabilityOfPrecipitation: { value: 20 } }] } };
+  else if (url.pathname === "/hourly") body = { properties: { periods: [
+    { startTime: "2026-09-07T11:00:00-05:00", endTime: "2026-09-07T12:00:00-05:00", temperature: 84, temperatureUnit: "F", shortForecast: "Cloudy" },
+    { startTime: "2026-09-07T10:00:00-05:00", endTime: "2026-09-07T12:00:00-05:00", shortForecast: "Slight chance thunderstorms", probabilityOfPrecipitation: { value: 20 } }] } };
   else if (url.pathname === "/daily") body = { properties: { periods: [{ startTime: "2026-09-07T06:00:00-05:00", endTime: "2026-09-07T18:00:00-05:00", isDaytime: true, temperature: 95, temperatureUnit: "F" }] } };
   else throw new Error(`Unexpected provider ${url}`);
   return Response.json(body);
 };
 const options = { latitude: 38.723, longitude: -89.956, unit: "fahrenheit", precipitationUnit: "mm", fetcher, observationsLoader: async () => observations, nowMs };
 const result = await buildSharedForecast(options);
+assert.deepEqual(result.hourly.temperature_2m.slice(10, 13), [80, 84, 88],
+  "current model hour, exact NWS hour, then multi-model fallback are independent of the daily high");
 assert.equal(result.daily.temperature_2m_max[0], 95, "NWS high corrects the raw model");
 assert.equal(result.daily.temperature_2m_max[1], 88, "three-model median tempers long-range outlier");
 assert.equal(result.current.temperature_2m, 83, "nearby correction retains its physical cap");
@@ -91,6 +96,32 @@ assert.deepEqual(await initial.json(), await again.json(), "cache preserves gene
 assert.ok([...cachedValues.keys()].every(key => !key.includes("NeverStoreThis")), "no place text in cache keys");
 await handleSharedForecastRequest(new Request(url.replace("unit=fahrenheit", "unit=celsius")), {}, {}, dependencies);
 assert.equal(cachedValues.size, 2, "temperature units partition the cache");
+const skyRequest = new Request(url + "&sky=3");
+const skyResult = await handleSharedForecastRequest(skyRequest, {}, {}, dependencies);
+assert.equal(skyResult.status, 200, "an unavailable satellite never blocks a forecast");
+assert.equal(cachedValues.size, 3, "opt-in sky data cannot poison a legacy forecast cache");
+assert.equal((await skyResult.json())._nearcastForecast.infrared, null);
+assert.ok(requests.some(u => u.searchParams.get("hourly")?.includes("wind_direction_600hPa")));
+const retried = await buildSharedForecast({ ...options, sky: true, fetcher: input =>
+  new URL(input).searchParams.get("hourly")?.includes("cape") ? new Response("unsupported", {status:400}) : fetcher(input)
+});
+assert.deepEqual(retried.current, result.current, "unsupported pressure fields fall back to the basic query");
+assert.deepEqual(stationSky({ cloudLayers: [
+  {amount:"SCT", base:{value:90, unitCode:"wmoUnit:m"}},
+  {amount:"OVC", base:{value:1400, unitCode:"wmoUnit:m"}},
+  {amount:"BKN", base:{value:860, unitCode:"wmoUnit:m"}}
+], rawMessage: "KSTL SCT015TCU BKN030 RMK TCU" }), {ceilingMeters:860, convectiveCloud:true});
+assert.deepEqual(stationSky({ rawMessage:"KSTL SCT030 RMK BKN030CB" }), {});
+assert.equal(await infraredTile(48, 2, nowMs, () => assert.fail("outside coverage")), null);
+const tile = await infraredTile(38.722, -89.97, nowMs, async input => {
+  const u = new URL(input);
+  assert.equal(u.hostname, "gibs.earthdata.nasa.gov");
+  assert.equal(u.searchParams.get("BBOX"), "-90.25,38.5,-89.75,39");
+  const age = nowMs - Date.parse(u.searchParams.get("TIME"));
+  assert.ok(age >= 3000000 && age < 3600000);
+  return new Response("invalid", {headers: {"Content-Type":"image/png"}});
+});
+assert.equal(tile, null, "invalid WMS response is ignored");
 const limited = await handleSharedForecastRequest(new Request(url.replace("38.72311", "38.800")), { FORECAST_RATE_LIMITER: { limit: async () => ({ success: false }) } }, {}, dependencies);
 assert.equal(limited.status, 429);
 const failure = await handleSharedForecastRequest(new Request(url.replace("38.72311", "39.800")), {}, {}, { fetcher: async () => new Response("offline", { status: 503 }) });

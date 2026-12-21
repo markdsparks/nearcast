@@ -1,5 +1,6 @@
 import "../shared-forecast.js";
 import "../current-reality.js";
+import { infraredTile } from "./sky-evidence.mjs";
 
 const shared = globalThis.NearcastSharedForecast;
 const CACHE_SECONDS = 300;
@@ -74,7 +75,7 @@ async function nwsEvidence(latitude, longitude, unit, fetcher, nowMs) {
     hourlyAvailable: Boolean(hourly), dailyAvailable: Boolean(daily) };
 }
 
-export async function buildSharedForecast({ latitude, longitude, unit, precipitationUnit, fetcher = fetch, observationsLoader, nowMs = Date.now() }) {
+export async function buildSharedForecast({ latitude, longitude, unit, precipitationUnit, fetcher = fetch, observationsLoader, nowMs = Date.now(), sky = false }) {
   const params = shared.buildForecastParams({ latitude, longitude, unit, precipitationUnit });
   const guidanceParams = new URLSearchParams({
     latitude: String(latitude), longitude: String(longitude), hourly: "temperature_2m",
@@ -83,7 +84,17 @@ export async function buildSharedForecast({ latitude, longitude, unit, precipita
   });
   // Existing providers only. Independent guidance is optional and bounded;
   // a missing source is represented as missing, never as agreement.
-  const primary = fetchPrimaryForecast(`https://api.open-meteo.com/v1/forecast?${params}`, fetcher);
+  const basic = `https://api.open-meteo.com/v1/forecast?${params}`;
+  if (sky) {
+    const winds = [850, 600, 300].flatMap(level => [`wind_speed_${level}hPa`, `wind_direction_${level}hPa`]);
+    params.set("hourly", [params.get("hourly"), "cape", "surface_pressure", ...winds].join(","));
+  }
+  const primary = fetchPrimaryForecast(`https://api.open-meteo.com/v1/forecast?${params}`, fetcher)
+    .catch(error => {
+      if (sky && /^forecast-provider-(400|422)$/.test(error.message)) return fetchPrimaryForecast(basic, fetcher);
+      throw error;
+    });
+  const infrared = sky ? infraredTile(latitude, longitude, nowMs, fetcher).catch(() => null) : null;
   const guidance = optionalWithin(json(`https://api.open-meteo.com/v1/forecast?${guidanceParams}`, fetcher));
   const nws = optionalWithin(nwsEvidence(latitude, longitude, unit, fetcher, nowMs));
   const observations = observationsLoader
@@ -96,7 +107,8 @@ export async function buildSharedForecast({ latitude, longitude, unit, precipita
   const baseline = shared.temperatureBaseline(data);
   const temperatureGuidance = guidanceJson ? shared.normalizeTemperatureGuidance(guidanceJson, { fetchedAtMs: nowMs }) : null;
   const rawCurrent = { ...data.current };
-  shared.applyTemperatureGuidance(data, { baseline, guidance: temperatureGuidance, nwsDaily: nwsData?.daily || [], nowMs });
+  shared.applyTemperatureGuidance(data, { baseline, guidance: temperatureGuidance,
+    nwsHourly: nwsData?.hourlyTemperatures, nwsDaily: nwsData?.daily, nowMs });
   const resolvedCurrent = shared.canonicalCurrentSnapshot(data, { nowMs });
   const numeric = value => typeof value === "number" && Number.isFinite(value);
   const required = ["temperature_2m", "apparent_temperature", "weather_code", "wind_speed_10m", "wind_direction_10m", "is_day"];
@@ -122,7 +134,8 @@ export async function buildSharedForecast({ latitude, longitude, unit, precipita
     },
     baseline, rawCurrent, temperatureGuidance, nws: nwsData,
     observations: observationData?.status === "ready" ? observationData : null,
-    nearbyApplied: Boolean(reality?.applied)
+    nearbyApplied: Boolean(reality?.applied),
+    ...(infrared ? { infrared: await optionalWithin(infrared, 120) } : {})
   };
   return data;
 }
@@ -140,6 +153,8 @@ export async function handleSharedForecastRequest(request, env = {}, ctx = {}, d
   }
   const cacheUrl = new URL("/api/forecast", url.origin);
   cacheUrl.search = new URLSearchParams({ lat: latitude.toFixed(3), lon: longitude.toFixed(3), unit, precipitation_unit: precipitationUnit }).toString();
+  const sky = url.searchParams.get("sky") === "3";
+  if (sky) cacheUrl.searchParams.set("sky", "3");
   const key = cacheUrl.toString();
   const cache = dependencies.cache ?? globalThis.caches?.default;
   const cached = cache ? await cache.match(new Request(key)) : null;
@@ -152,7 +167,7 @@ export async function handleSharedForecastRequest(request, env = {}, ctx = {}, d
   try {
     let pending = inflight.get(key);
     if (!pending) {
-      pending = buildSharedForecast({ latitude, longitude, unit, precipitationUnit,
+      pending = buildSharedForecast({ latitude, longitude, unit, precipitationUnit, sky,
         fetcher: dependencies.fetcher, observationsLoader: dependencies.observationsLoader, nowMs: dependencies.nowMs })
         .finally(() => { if (inflight.get(key) === pending) inflight.delete(key); });
       inflight.set(key, pending);

@@ -5,6 +5,7 @@ import {
 } from "./radar-generation-consumer.mjs";
 import "../weather-truth.js";
 import { handleSharedForecastRequest } from "./shared-forecast-service.mjs";
+import { stationSky } from "./sky-evidence.mjs";
 
 const {
   planWeatherWatchCurrentState: sharedPlanWeatherWatchCurrentState,
@@ -3839,6 +3840,7 @@ function currentRealityObservation(candidate, json) {
     distanceKm: Math.round(candidate.distanceKm * 10) / 10,
     observedAtMs,
     temperatureC,
+    ...stationSky(properties),
     relativeHumidity: currentRealityNumber(properties.relativeHumidity?.value),
     windSpeedMps: currentRealityNumber(properties.windSpeed?.value),
     windGustMps: currentRealityNumber(properties.windGust?.value),

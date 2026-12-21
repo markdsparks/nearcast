@@ -76,10 +76,38 @@ assert.deepEqual(nwsMetric.daily, [{ date: "2026-09-07", high: 30, low: 20 }]);
 shared.applyTemperatureGuidance(data, { baseline, guidance, nwsDaily: nws.daily, nowMs });
 assert.equal(data.daily.temperature_2m_max[0], 86);
 assert.equal(data.daily.temperature_2m_min[0], 68);
-assert.equal(Math.max(...data.hourly.temperature_2m), 86);
-assert.equal(Math.min(...data.hourly.temperature_2m), 68);
+assert.deepEqual(data.hourly.temperature_2m, once.hourly.temperature_2m,
+  "daily extrema alone never warp the hourly guidance");
 data.hourly.temperature_2m.forEach((value, index) => assert.ok(Math.abs(data.hourly.apparent_temperature[index] - value - 5) < 1e-9));
 assert.deepEqual(data.current, oldCurrent, "NWS daily adjustment never overwrites current observations");
+
+// Maryville, IL, Dec 14: the overnight 40.3°F peak used to pull the
+// entire curve down 5.3°F when the NWS daytime high was 35°F.
+const winter = fixture();
+winter.utc_offset_seconds = -21600;
+winter.hourly.time = time.map(t => t.replace("09-07", "12-14"));
+winter.daily.time = ["2026-12-14"];
+winter.hourly.temperature_2m = [40.1, 40.3, 40.1, 40.1, 39.2, 37.9, 35.9, 34, 32, 32.2, 32.6, 32.6, 32.9];
+winter.hourly.apparent_temperature = winter.hourly.temperature_2m.map(t => t - 10);
+winter.current = { time: "2026-12-14T07:30", temperature_2m: 34.33, weather_code: 75 };
+const winterNow = Date.parse("2026-12-14T07:30:00-06:00");
+const winterBase = shared.temperatureBaseline(winter);
+const snowHourly = { properties: { periods: [35, 34, 33, 34, 33, null].map((temperature, i) => ({
+  startTime: winter.hourly.time[7 + i] + ":00-06:00", endTime: winter.hourly.time[8 + i] + ":00-06:00",
+  temperature, temperatureUnit: "F", shortForecast: "Light Snow"
+})) } };
+const snowNws = shared.normalizeNwsEvidence(snowHourly);
+assert.equal(snowNws.periods.length, 0);
+assert.equal(snowNws.hourlyTemperatures.length, 5);
+assert.equal(shared.normalizeNwsEvidence(snowHourly, null, { unit: "celsius" }).hourlyTemperatures[1].temperature, 10 / 9);
+const snowOptions = { baseline: winterBase, nowMs: winterNow, nwsDaily: [{ date: "2026-12-14", high: 35, low: null }] };
+shared.applyTemperatureGuidance(winter, snowOptions);
+assert.deepEqual(winter.hourly.temperature_2m, winterBase.hourlyTemperature);
+shared.applyTemperatureGuidance(winter, { ...snowOptions, nwsHourly: snowNws.hourlyTemperatures });
+assert.deepEqual(winter.hourly.temperature_2m.slice(7), [34, 34, 33, 34, 33, 32.9]);
+assert.equal(winter.daily.temperature_2m_max[0], 35);
+assert.equal(winter.hourly.apparent_temperature[8], 24);
+assert.equal(winter.current.temperature_2m, 34.33);
 
 const empty = fixture();
 empty.hourly.temperature_2m = time.map(() => null);

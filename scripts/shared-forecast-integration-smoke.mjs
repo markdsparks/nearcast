@@ -80,6 +80,14 @@ assert.ok(Math.abs(context.forecastTemperatureBaselineByForecast.get(converted).
 context.rebuildForecastTemperatures(converted, realNow);
 assert.ok(Math.abs(converted.hourly.temperature_2m[11] - 30) < 1e-8, "later evidence cannot compound old-unit correction");
 
+const local = structuredClone(wire);
+local._nearcastForecast.nws = { hourlyTemperatures: [{ atMs: shared.parseTimestamp(times[11], raw), temperature: 77 }] };
+const official = context.hydrateSharedForecast(local, place);
+assert.equal(official.hourly.temperature_2m[11], 77);
+const metric = context.convertForecastUnits(official, "fahrenheit", "celsius");
+context.rebuildForecastTemperatures(metric, realNow);
+assert.equal(metric.hourly.temperature_2m[11], 25, "NWS hours survive a change in display units");
+
 const pending = context.fetchForecast(place, true);
 context.state.unit = "celsius";
 resolveFetch(structuredClone(wire));

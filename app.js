@@ -1,4 +1,4 @@
-const VERSION = "3.0.413";
+const VERSION = "3.0.414";
 // Kept only long enough to remove the old persisted Home lens. Home is the
 // family's stable first look, so every fresh app/location visit begins with
 // Hourly + Temperature. The full Hourly surface owns its separate controls.
@@ -9963,6 +9963,7 @@ function rebuildForecastTemperatures(data, nowMs = forecastNowMs(data)) {
   return NearcastSharedForecast.applyTemperatureGuidance(data, {
     baseline: forecastTemperatureGuidanceBaseline(data),
     guidance: forecastTemperatureGuidanceByForecast.get(data),
+    nwsHourly: nwsConvectiveEvidenceByForecast.get(data)?.hourlyTemperatures,
     nwsDaily: nwsConvectiveEvidenceByForecast.get(data)?.daily || [],
     nowMs,
     parseTimestamp: parseForecastTimestamp
@@ -11229,7 +11230,10 @@ function convertForecastUnits(data, fromUnit, toUnit) {
   });
   const nws = nwsConvectiveEvidenceByForecast.get(data);
   if (nws) nwsConvectiveEvidenceByForecast.set(converted, {
-    ...nws, daily: (nws.daily || []).map(day => ({ ...day,
+    ...nws, hourlyTemperatures: (nws.hourlyTemperatures || []).map(hour => ({ ...hour,
+      temperature: convertNumber(hour.temperature, temp)
+    })),
+    daily: (nws.daily || []).map(day => ({ ...day,
       high: convertNumber(day.high, temp), low: convertNumber(day.low, temp)
     }))
   });
@@ -19447,7 +19451,7 @@ async function fetchAlerts(place) {
 }
 
 function nwsConvectiveCacheKey(place) {
-  return `nws-convective:${Number(place.latitude).toFixed(3)}:${Number(place.longitude).toFixed(3)}`;
+  return `nws-convective:${state.unit}:${Number(place.latitude).toFixed(3)}:${Number(place.longitude).toFixed(3)}`;
 }
 
 function readNwsConvectiveCache(key, maxAge) {
@@ -19479,6 +19483,7 @@ function normalizeNwsConvectiveEvidence(json, place, dailyJson = null) {
 
 async function fetchNwsConvectiveEvidence(place, force = false) {
   if (!placeSupportsNwsAlerts(place)) return { placeId: place?.id || "", checkedAt: Date.now(), periods: [] };
+  const requestedUnit = state.unit;
   const hourlyKey = nwsConvectiveCacheKey(place);
   const cached = !force ? readNwsConvectiveCache(hourlyKey, NWS_CONVECTIVE_CACHE_MS) : null;
   if (cached) return { ...cached, placeId: place.id };
@@ -19503,6 +19508,7 @@ async function fetchNwsConvectiveEvidence(place, force = false) {
     ? fetchJsonWithTimeout(dailyUrl, NWS_CONVECTIVE_FETCH_TIMEOUT_MS, null, { headers: { Accept: "application/geo+json" } }).catch(() => null)
     : Promise.resolve(null);
   const [hourly, daily] = await Promise.all([hourlyRequest, dailyRequest]);
+  if (requestedUnit !== state.unit) throw new Error("Forecast units changed during NWS request");
   const evidence = normalizeNwsConvectiveEvidence(hourly, place, daily);
   saveNwsConvectiveCache(hourlyKey, evidence);
   return evidence;
