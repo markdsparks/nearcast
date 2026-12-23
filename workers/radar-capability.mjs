@@ -5,6 +5,7 @@ import {
 } from "./radar-generation-consumer.mjs";
 import "../weather-truth.js";
 import { handleSharedForecastRequest } from "./shared-forecast-service.mjs";
+import { pulsePlaceReview, pulsePlanReview } from "./nearcast-pulse.mjs";
 import { stationSky } from "./sky-evidence.mjs";
 
 const {
@@ -302,6 +303,8 @@ export async function handlePlanWatchNotificationConfigRequest(request, env = {}
     nativeOwnerScopes: ["native-v1"],
     nativeNotificationPolicyVersion: 1,
     nativeSavedPlaceWatchesVersion: 1,
+    nativeTimeChoiceVersion: 1,
+    nativePulseVersion: 1,
     checkedAt: new Date().toISOString(),
     push: {
       state: publicKey && privateKey ? "ready" : publicKey ? "missing-vapid-private-key" : "missing-vapid-key",
@@ -741,11 +744,19 @@ export async function handlePlanWatchNotificationRegisterRequest(request, env = 
       existingRecord?.places,
       { native: owner === "native-v1", resetBaseline: clientUnitChanged }
     ),
+    ...(existingRecord?.pulseSentAt ? { pulseSentAt: existingRecord.pulseSentAt } : {}),
     ...(existingRecord?.lastRoutineSentAt ? { lastRoutineSentAt: existingRecord.lastRoutineSentAt } : {}),
     registeredAt: existingRecord?.registeredAt || now.toISOString(),
     updatedAt: now.toISOString(),
     expiresAt
   };
+  // Turning Pulse off retires just the extra hour comparisons. A later
+  // opt-in starts quietly, preserving ordinary watches and delivery limits.
+  if (pulseEnabled(existingRecord) && !pulseEnabled(record)) {
+    for (const target of [...record.plans, ...record.places]) {
+      if (target.lastKnown?.snapshot) delete target.lastKnown.snapshot.pulse;
+    }
+  }
   await store.putJson(planWatchSubscriptionStorageName(subscriptionId), record);
   if (store.deleteJson && planWatchRecordHasDeliveryChannel(existingRecord)) {
     await store.deleteJson(planWatchRegistrationCapStorageName());
@@ -765,6 +776,8 @@ export async function handlePlanWatchNotificationRegisterRequest(request, env = 
     subscriptionId,
     ...(owner ? { owner } : {}),
     ...(client.notificationPolicy ? { notificationPolicyVersion: 1 } : {}),
+    ...(client.notificationPolicy?.pulseVersion === 1 ? { pulseVersion: 1 } : {}),
+    ...(owner === "native-v1" && record.plans.some((plan) => plan.startRange) ? { timeChoiceVersion: 1 } : {}),
     planCount: record.plans.length,
     placeCount: record.places.length,
     ...(owner === "native-v1" && record.places.length ? { placeWatchVersion: 1 } : {}),
@@ -2864,7 +2877,14 @@ async function evaluatePlanWatchSubscription(record, store, env = {}, options = 
   const eligibleCandidates = options.urgentOnly
     ? candidates.filter(planWatchCandidateIsUrgent)
     : candidates;
-  const top = eligibleCandidates.sort((a, b) => b.priority - a.priority)[0];
+  const preferWarnings = pulseEnabled(record);
+  const top = eligibleCandidates.sort((a, b) => {
+    if (preferWarnings) {
+      const official = Number(planWatchCandidateIsUrgent(b)) - Number(planWatchCandidateIsUrgent(a));
+      if (official) return official;
+    }
+    return b.priority - a.priority;
+  })[0];
   let deliveredCandidate = null;
   if (top) {
     if (options.dryRun) {
@@ -2917,6 +2937,8 @@ async function evaluatePlanWatchSubscription(record, store, env = {}, options = 
     result.updated = Math.max(0, result.updated - result.deferred);
     const nextRecord = {
       ...record,
+      ...(result.sent && pulseEnabled(record) && !top.type.includes("alert")
+        ? { pulseSentAt: [...pulseRecent(record, Date.now()), Date.now()].slice(-2) } : {}),
       ...(result.sent && record?.client?.owner === "native-v1" && !planWatchCandidateIsUrgent(top) ? { lastRoutineSentAt: new Date().toISOString() } : {}),
       plans: persisted.plans,
       places: persisted.places,
@@ -2966,8 +2988,20 @@ export function normalizeNativeNotificationPolicy(value) {
   if (!value || typeof value !== "object" ||
       !Number.isInteger(value.quietStart) || value.quietStart < 0 || value.quietStart > 23 ||
       !Number.isInteger(value.quietEnd) || value.quietEnd < 0 || value.quietEnd > 23 ||
+      (value.pulseVersion !== undefined && value.pulseVersion !== 1) ||
       ![60, 180, 360].includes(value.minimumIntervalMinutes)) return null;
-  return { quietStart: value.quietStart, quietEnd: value.quietEnd, minimumIntervalMinutes: value.minimumIntervalMinutes };
+  return { quietStart: value.quietStart, quietEnd: value.quietEnd, minimumIntervalMinutes: value.minimumIntervalMinutes,
+    ...(value.pulseVersion === 1 ? { pulseVersion: 1 } : {}) };
+}
+
+function pulseEnabled(record) {
+  return record?.client?.owner === "native-v1" &&
+    normalizeNativeNotificationPolicy(record.client.notificationPolicy)?.pulseVersion === 1;
+}
+
+function pulseRecent(record, now) {
+  if (!Array.isArray(record.pulseSentAt)) return [];
+  return record.pulseSentAt.filter((at) => Number.isFinite(at) && at <= now && now - at < 24 * 3600_000);
 }
 
 export function planWatchCandidateInCooldown(record = {}, candidate = {}, now = new Date()) {
@@ -2976,7 +3010,10 @@ export function planWatchCandidateInCooldown(record = {}, candidate = {}, now = 
   if (!policy) return false;
   const sent = Date.parse(record.lastRoutineSentAt || "");
   const elapsed = new Date(now).getTime() - sent;
-  return Number.isFinite(elapsed) && elapsed >= 0 && elapsed < policy.minimumIntervalMinutes * 60_000;
+  const pulse = policy.pulseVersion === 1 && !String(candidate.type || "").includes("alert");
+  if (pulse && pulseRecent(record, new Date(now).getTime()).length >= 2) return true;
+  const spacing = pulse ? Math.max(180, policy.minimumIntervalMinutes) : policy.minimumIntervalMinutes;
+  return Number.isFinite(elapsed) && elapsed >= 0 && elapsed < spacing * 60_000;
 }
 
 async function planWatchDeliveryFingerprint(record = {}, candidate = {}) {
@@ -3047,7 +3084,138 @@ export function planWatchPersistedEvaluationTargets({
   };
 }
 
-async function evaluatePlanWatchPlan(plan, record = {}, context = {}) {
+// The forecast provider labels accumulations and peak gusts at the end
+// of the interval. Match by civil timestamp within unambiguous stretches.
+// Leave the original cache intact for Pulse's separate raw-interval reader.
+function planChoiceForecast(forecast) {
+  const raw = forecast?.hourly;
+  if (!Array.isArray(raw?.time)) return forecast;
+  const byStamp = new Map();
+  raw.time.forEach((stamp, i) => byStamp.set(stamp, byStamp.has(stamp) ? null : i));
+  const closing = raw.time.map(stamp => {
+    if (typeof stamp !== "string" || !/^\d{4}-\d\d-\d\dT([01]\d|2[0-3]):00$/.test(stamp)) return null;
+    const ms = Date.parse(stamp + ":00Z");
+    if (!Number.isFinite(ms)) return null;
+    return byStamp.get(new Date(ms + 3600000).toISOString().slice(0, 16)) ?? null;
+  });
+  const hourly = { ...raw };
+  for (const field of ["precipitation_probability", "precipitation", "wind_gusts_10m", "weather_code"]) {
+    hourly[field] = closing.map((end, i) => {
+      if (end == null) return null;
+      const value = raw[field]?.[end];
+      if (field !== "weather_code" || !Number.isInteger(value) || value >= 51) return value;
+      const first = raw[field]?.[i];
+      return Number.isInteger(first) && first < 51 ? first : value;
+    });
+  }
+  return { ...forecast, hourly };
+}
+
+// Local forecast hours cover [hour, hour + 1). Keep nulls, repeated hours and
+// gaps distinct from dry weather. The choice stays inside one civil day.
+export function planTimeChoiceEvidence(plan, forecast, unit, alerts = [], now = Date.now()) {
+  return choiceFromIntervals(plan, planChoiceForecast(forecast), unit, alerts, now);
+}
+
+function choiceFromIntervals(plan, forecast, unit, alerts = [], now = Date.now()) {
+  if (!plan.startRange || forecast?.timezone !== plan.timezone) return null;
+  const day = planWatchDateWindowForTimeZone(plan.targetDate, plan.timezone);
+  if (!day) return null;
+  const clockShift = day.endMs - day.startMs - 86400000;
+  const epochAt = (minute) => {
+    if (!clockShift) return day.startMs + minute * 60000;
+    const stamp = planWatchZonedDateHourMs(plan.targetDate, minute / 60, plan.timezone);
+    if (clockShift <= 0 || !Number.isFinite(stamp)) return stamp;
+    const formatter = new Intl.DateTimeFormat("en-GB", { timeZone: plan.timezone,
+      month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+    const label = formatter.format(stamp);
+    return [stamp - clockShift, stamp + clockShift].some((other) => formatter.format(other) === label) ? NaN : stamp;
+  };
+  const raw = forecast.hourly || {};
+  const byHour = new Map();
+  const fields = ["precipitation_probability", "precipitation", "apparent_temperature",
+    "wind_gusts_10m", "wind_speed_10m", "weather_code", "temperature_2m", "uv_index"];
+  for (const [index, time] of (raw.time || []).entries()) {
+    if (typeof time !== "string" || !time.startsWith(plan.targetDate + "T") || !/T([01]\d|2[0-3]):00$/.test(time)) continue;
+    const hour = planWatchLocalHour(time);
+    const values = fields.map((key) => raw[key]?.[index]);
+    const [chance, amount, feels, gust, wind, code, , uv] = values;
+    const valid = values.every(Number.isFinite) && chance >= 0 && chance <= 100 && amount >= 0 &&
+      gust >= 0 && wind >= 0 && Number.isInteger(code) && code >= 0 && code <= 99 && uv >= 0;
+    byHour.set(hour, byHour.has(hour) || !valid ? null : { hour, chance, amount, feels, gust, wind, code });
+  }
+  const duration = Math.round((plan.endHour - plan.startHour) * 60);
+  const start = Math.round(plan.startHour * 60);
+  const rowsAt = (minute) => {
+    const rows = [];
+    for (let hour = Math.floor(minute / 60); hour * 60 < minute + duration; hour++) {
+      const row = byHour.get(hour);
+      if (!row) return null;
+      rows.push(row);
+    }
+    return rows;
+  };
+  const chosen = rowsAt(start);
+  const chosenStart = epochAt(start), chosenEnd = epochAt(start + duration);
+  if (!chosen?.length || chosenEnd - chosenStart !== duration * 60000 || chosenEnd <= now) return null;
+  const wet = chosen.find((row) => row.chance >= 50 || row.amount > 0 || row.code >= 51);
+  const impact = wet ? Math.max(start, wet.hour * 60) : -1;
+  const peak = (key) => chosen.reduce((best, row) => row[key] > best[key] ? row : best);
+  const result = { impact, storm: wet?.code >= 95, alternate: null,
+    gustMinute: Math.max(start, peak("gust").hour * 60), feelsMinute: Math.max(start, peak("feels").hour * 60) };
+  if (!wet || chosenStart <= now || plan.startRange.earliest === plan.startRange.latest) return result;
+
+  const dailyIndex = forecast.daily?.time?.indexOf(plan.targetDate) ?? -1;
+  const solarMinute = (key) => {
+    const value = forecast.daily?.[key]?.[dailyIndex];
+    return typeof value === "string" && value.startsWith(plan.targetDate + "T") && /T([01]\d|2[0-3]):[0-5]\d$/.test(value)
+      ? Math.round(planWatchLocalHour(value) * 60) : NaN;
+  };
+  const sunrise = solarMinute("sunrise"), sunset = solarMinute("sunset");
+  const earliest = Math.round(plan.startRange.earliest * 60), latest = Math.round(plan.startRange.latest * 60);
+  // Closest available start wins; prefer earlier on a tie. Include the
+  // boundaries even when someone edited a plan to a non-quarter-hour time.
+  const candidates = new Set([earliest, latest]);
+  for (let minute = Math.ceil(earliest / 15) * 15; minute <= latest; minute += 15) candidates.add(minute);
+  for (const minute of [...candidates].sort((a, b) => Math.abs(a - start) - Math.abs(b - start) || a - b)) {
+    if (minute === start || !(minute >= sunrise && minute + duration <= sunset)) continue;
+    const startMs = epochAt(minute), endMs = epochAt(minute + duration);
+    if (endMs - startMs !== duration * 60000 || startMs <= now || topPlanWatchAlert(alerts, startMs, endMs)) continue;
+    const rows = rowsAt(minute);
+    if (rows?.every((row) => row.chance <= 30 && row.amount === 0 && row.code <= 3 &&
+        row.gust < (unit === "celsius" ? 48 : 30) && row.wind < (unit === "celsius" ? 32 : 20) &&
+        row.feels >= (unit === "celsius" ? 0 : 32) && row.feels <= (unit === "celsius" ? 30 : 86))) {
+      result.alternate = minute;
+      break;
+    }
+  }
+  return result;
+}
+
+function planChoiceClock(minute) {
+  return planWatchEventClockLabel("T" + Math.floor(minute / 60) + ":" + String(minute % 60).padStart(2, "0"));
+}
+
+export function planTimeChoiceChange(plan, evidence, previous, change) {
+  if (!evidence || change?.type?.includes("alert")) return change;
+  const before = previous?.choiceImpact;
+  const moved = Number.isInteger(before) && before !== evidence.impact &&
+    (before === -1 || evidence.impact === -1 || Math.abs(before - evidence.impact) >= 60);
+  const rainChange = change?.type === "plan-rain" && change.notify;
+  if (evidence.impact >= 0 && (rainChange || moved) && (!change?.notify || rainChange || change.type === "plan-score")) {
+    let body = (evidence.storm ? "Thunderstorms possible" : "Precipitation possible") + " around " + planChoiceClock(evidence.impact) + " during your plan.";
+    if (evidence.alternate != null) body += " A " + planChoiceClock(evidence.alternate) + " start has at most a 30% precipitation chance throughout.";
+    return { ...change, title: plan.title, body, type: "plan-rain", priority: change?.priority || 90, notify: true, updateBaseline: true };
+  }
+  if (moved && !change?.notify) return { ...change, updateBaseline: true };
+  if (change?.notify && ["plan-wind", "plan-heat"].includes(change.type)) {
+    const minute = change.type === "plan-wind" ? evidence.gustMinute : evidence.feelsMinute;
+    return { ...change, body: change.body + " Peak around " + planChoiceClock(minute) + "." };
+  }
+  return change;
+}
+
+export async function evaluatePlanWatchPlan(plan, record = {}, context = {}) {
   const originalPlan = plan;
   plan = rollNativePlanWatchRoutine(plan, record.client);
   const rolled = plan !== originalPlan;
@@ -3060,8 +3228,13 @@ async function evaluatePlanWatchPlan(plan, record = {}, context = {}) {
   }
   const unit = record?.client?.unit === "celsius" ? "celsius" : "fahrenheit";
   const forecast = await cachedPlanWatchForecast(plan.place, unit, context);
-  const stats = planWatchWindowStats(plan, forecast, unit);
-  if (!stats) return { plan, updated: false, candidate: null, error: "forecast-window-unavailable" };
+  const timed = plan.startRange || pulseEnabled(record);
+  const intervals = timed ? planChoiceForecast(forecast) : forecast;
+  const stats = planWatchWindowStats(plan, intervals, unit, timed);
+  if (!stats) {
+    if (timed) return evaluateUrgentPlanWatchAlert(plan, record, context);
+    return { plan, updated: false, candidate: null, error: "forecast-window-unavailable" };
+  }
   const alertState = await cachedPlanWatchAlerts(plan.place, context);
   if (alertState.readiness === "error") {
     return { plan, updated: false, candidate: null, error: "official-alert-fetch-error", alertReadiness: "error" };
@@ -3071,11 +3244,34 @@ async function evaluatePlanWatchPlan(plan, record = {}, context = {}) {
   const alert = alertState.readiness === "supported"
     ? topPlanWatchAlert(alertState.alerts, windowMs.startMs, windowMs.endMs)
     : null;
+  const choice = plan.startRange ? choiceFromIntervals(plan, intervals, unit, alertState.alerts, context.now ?? Date.now()) : null;
+  if (plan.startRange && !choice) {
+    if (alert) return evaluateUrgentPlanWatchAlert(plan, record, context);
+    return { plan, updated: false, candidate: null, error: "choice-hourly-unavailable" };
+  }
   const current = sharedPlanWeatherWatchCurrentState(plan, stats, alert, unit);
   preservePlanWatchAlertBaseline(current, plan.lastKnown, alertState.readiness);
   const checkedAt = new Date().toISOString();
   if (current?.snapshot) current.snapshot = { ...current.snapshot, checkedAt: Date.parse(checkedAt) };
-  const change = sharedPlanWeatherWatchStateChange(plan.lastKnown, current);
+  if (choice) current.snapshot.choiceImpact = choice.impact;
+  // A Pulse alternative has its own stricter full-window checks below.
+  const choiceForNotice = choice && pulseEnabled(record) ? { ...choice, alternate: null } : choice;
+  let change = planTimeChoiceChange(plan, choiceForNotice, plan.lastKnown?.snapshot,
+    sharedPlanWeatherWatchStateChange(plan.lastKnown, current));
+  if (pulseEnabled(record) && !alert && current.snapshot) {
+    const busy = (startMs, endMs) => (record.plans || []).some((other) => {
+      if (other.id === plan.id) return false;
+      // A recurring window is rolled to its first occurrence still active
+      // at the proposed start, using its own zone rather than the plan's.
+      const agenda = other.routine ? rollNativePlanWatchRoutine(other, record.client, new Date(startMs)) : other;
+      return (agenda.windows || [agenda]).some((item) => {
+        const window = planWatchWindowMsForTimeZone(item, other.timezone);
+        return !window || (window.startMs < endMs && startMs < window.endMs);
+      });
+    });
+    change = pulsePlanReview(plan, record, forecast, alertState, planWatchDateWindowForTimeZone(plan.targetDate, plan.timezone),
+      context.now ?? Date.now(), busy, current.snapshot, change);
+  }
   const lastKnown = sharedPlanWeatherLastKnownFromState(plan, current, change, checkedAt);
   const nextPlan = change?.updateBaseline ? { ...plan, lastKnown } : {
     ...plan,
@@ -3085,6 +3281,11 @@ async function evaluatePlanWatchPlan(plan, record = {}, context = {}) {
     }
   };
   const candidate = change?.notify ? sharedPlanWeatherNotificationCandidate(plan, current, change) : null;
+  if (choice && candidate && change.body && !change.type.includes("alert")) candidate.notification.body = change.body;
+  if (candidate && change.pulse) {
+    candidate.notification.title = change.title;
+    candidate.notification.body = change.body;
+  }
   return {
     plan: nextPlan,
     updated: Boolean(change?.updateBaseline) || rolled,
@@ -3172,6 +3373,10 @@ export async function evaluateSavedPlaceWatch(watchedPlace, record = {}, context
     const initialWarning = current.snapshot.days.find((day) => day.alertTone === "warning" &&
       !previousDays.some((prior) => prior.date === day.date && prior.alertTone === day.alertTone && prior.alertEvent === day.alertEvent));
     if (initialWarning) change = savedPlaceWatchDayChange(current.snapshot, { ...initialWarning, alertTone: "", alertEvent: "" }, initialWarning);
+  }
+  if (pulseEnabled(record)) {
+    change = pulsePlaceReview(current.snapshot, watchedPlace.lastKnown?.snapshot, forecast,
+      (date) => planWatchDateWindowForTimeZone(date, forecast.timezone), change);
   }
   const lastKnown = savedPlaceWatchLastKnownFromState(watchedPlace, current, change);
   const nextPlace = change?.updateBaseline ? { ...watchedPlace, ...(native && validTimeZone(forecast.timezone) ? { timezone: forecast.timezone } : {}), lastKnown } : {
@@ -3605,10 +3810,11 @@ function savedPlaceWatchNotificationRoute(change = {}, current = {}) {
   if (type.includes("heat")) {
     return { target: "place-hourly", detail: "feels", timeScope: dayLabel || "today" };
   }
-  if (type.includes("wind")) {
+  if (type === "place-wind") {
     return { target: "place-hourly", detail: "wind", timeScope: dayLabel || "today" };
   }
-  if (type.includes("storm") || type.includes("rain") || type.includes("clear") || type.includes("precip")) {
+  if (type === "place-snow" || type === "place-dry-window" ||
+      type.includes("storm") || type.includes("rain") || type.includes("clear") || type.includes("precip")) {
     return { target: "place-hourly", detail: "rain", timeScope: dayLabel || "today" };
   }
   return { target: "watching", detail: "", timeScope: dayLabel || "" };
@@ -3651,6 +3857,7 @@ function savedPlaceWatchNotificationCandidate(watchedPlace, current, change = {}
     const url = new URL(candidate.notification.url, "https://getnearcast.app");
     url.searchParams.set("target", target);
     if (change.day?.date) url.searchParams.set("date", change.day.date);
+    if (Number.isInteger(change.hour)) url.searchParams.set("hour", String(change.hour));
     if (validTimeZone(current.snapshot?.timezone)) url.searchParams.set("timezone", current.snapshot.timezone);
     url.searchParams.set("lat", String(watchedPlace.place.latitude));
     url.searchParams.set("lon", String(watchedPlace.place.longitude));
@@ -3726,12 +3933,14 @@ async function fetchPlanWatchForecast(place = {}, unit = "fahrenheit") {
       "apparent_temperature",
       "precipitation_probability",
       "precipitation",
+      "snowfall",
       "weather_code",
       "wind_speed_10m",
       "wind_gusts_10m",
       "uv_index"
     ].join(","),
     daily: [
+      "sunrise", "sunset",
       "weather_code",
       "temperature_2m_max",
       "temperature_2m_min",
@@ -4149,17 +4358,30 @@ export function planWatchCanonicalEventForBackgroundEvaluation(plan, forecast, u
   return canonical;
 }
 
-function planWatchWindowStats(plan, forecast, unit = "fahrenheit") {
+function planWatchWindowStats(plan, forecast, unit = "fahrenheit", timed = false) {
   const hourly = forecast?.hourly || {};
   const times = Array.isArray(hourly.time) ? hourly.time : [];
   if (!times.length || !plan?.targetDate) return null;
   const windows = Array.isArray(plan.windows) && plan.windows.length ? plan.windows : [plan];
   const indexes = times.reduce((result, time, index) => {
     const hour = planWatchLocalHour(time);
-    const window = windows.find((item) => String(time).startsWith(item.targetDate));
-    if (window && hour >= finiteNumber(window.startHour, 0) && hour < finiteNumber(window.endHour, 24)) result.push(index);
+    const overlaps = windows.some((item) => String(time).startsWith(item.targetDate) &&
+      (timed ? hour + 1 > item.startHour : hour >= item.startHour) && hour < item.endHour);
+    if (overlaps) result.push(index);
     return result;
   }, []);
+  // Missing intervals must not look like a dry plan or reset its baseline.
+  if (timed) {
+    const expected = new Set();
+    for (const item of windows) {
+      for (let hour = Math.floor(item.startHour); hour < Math.min(24, item.endHour); hour++) {
+        expected.add(item.targetDate + "T" + String(hour).padStart(2, "0") + ":00");
+      }
+    }
+    if (!indexes.length || indexes.length !== expected.size || indexes.some(index =>
+        !expected.delete(times[index]) || ["precipitation_probability", "precipitation", "wind_gusts_10m", "weather_code",
+          "wind_speed_10m", "apparent_temperature", "temperature_2m"].some(key => !Number.isFinite(hourly[key]?.[index])))) return null;
+  }
   const dailyIndex = Array.isArray(forecast?.daily?.time)
     ? forecast.daily.time.indexOf(plan.targetDate)
     : -1;
@@ -4382,6 +4604,28 @@ async function sendPlanWatchDelivery(record, notification, store, env = {}) {
   return { ok: false, status: 0, body: "missing-delivery-channel" };
 }
 
+// The web worker resolves relative plan URLs against the app root. Native
+// routing only accepts absolute trusted URLs. Anchor exactly the evaluator's
+// plan link, with the same plan ID, at the fixed Nearcast origin.
+export function planWatchApnsPayload(notification) {
+  const payload = normalizePendingPlanWatchNotification(notification);
+  let url = payload.url;
+  if (payload.target === "plan" && payload.memoryId && payload.source === "plan-watch-evaluator" &&
+      url.startsWith("./?nearcast=notification&target=plan&memoryId=")) {
+    const link = new URL(url, "https://getnearcast.app/");
+    if (link.searchParams.get("memoryId") === payload.memoryId &&
+        link.searchParams.get("source") === payload.source) url = link.toString();
+  }
+  return {
+    aps: { alert: { title: payload.title, body: payload.body }, sound: "default" },
+    nearcast: {
+      url, memoryId: payload.memoryId, placeId: payload.placeId, target: payload.target,
+      detail: payload.detail, signal: payload.signal, timeScope: payload.timeScope,
+      mode: payload.mode, source: payload.source
+    }
+  };
+}
+
 async function sendPlanWatchApns(nativeChannel, notification, env = {}) {
   if (!planWatchApnsConfigured(env)) {
     return { ok: false, status: 0, body: "missing-apns-config" };
@@ -4410,26 +4654,7 @@ async function sendPlanWatchApns(nativeChannel, notification, env = {}) {
       "apns-expiration": String(Math.floor(Date.now() / 1000) + PLAN_WATCH_PUSH_TTL_SECONDS),
       "content-type": "application/json"
     },
-    body: JSON.stringify({
-      aps: {
-        alert: {
-          title: payload.title,
-          body: payload.body
-        },
-        sound: "default"
-      },
-      nearcast: {
-        url: payload.url,
-        memoryId: payload.memoryId,
-        placeId: payload.placeId,
-        target: payload.target,
-        detail: payload.detail,
-        signal: payload.signal,
-        timeScope: payload.timeScope,
-        mode: payload.mode,
-        source: payload.source
-      }
-    })
+    body: JSON.stringify(planWatchApnsPayload(payload))
   }, env);
 }
 
@@ -4717,6 +4942,7 @@ function sameRegisteredPlanWindow(a = {}, b = {}) {
   return Boolean(
     a.id === b.id &&
     a.targetDate === b.targetDate &&
+    JSON.stringify(a.startRange || null) === JSON.stringify(b.startRange || null) &&
     a.startHour === b.startHour &&
     a.endHour === b.endHour &&
     JSON.stringify(a.windows || []) === JSON.stringify(b.windows || []) &&
@@ -4811,7 +5037,14 @@ function normalizePlanWatchPlan(value, owner) {
     return { id: cleanText(window.id || `window-${index}`, 96), targetDate, startHour: windowStart, endHour: windowEnd };
   }).filter(Boolean);
   if (native && Array.isArray(value.windows) && (windows.length !== value.windows.length || (routine && windows.length !== 1))) return null;
+  const range = native ? value.startRange : null;
+  if (range != null && (routine || value.scheduleType !== "single" || windows.length !== 1 ||
+      windows[0].targetDate !== targetDate || windows[0].startHour !== startHour || windows[0].endHour !== endHour ||
+      !Number.isFinite(range.earliest) || !Number.isFinite(range.latest) ||
+      range.earliest < 0 || range.earliest > startHour || range.latest < startHour ||
+      range.latest + endHour - startHour > 24.000001)) return null;
   const normalized = {
+    ...(range ? { startRange: { earliest: range.earliest, latest: range.latest } } : {}),
     id,
     title: cleanText(value.title, 120),
     targetDate,
@@ -4942,6 +5175,7 @@ function normalizePlanWatchSnapshot(value) {
     placeId: cleanText(value.placeId, 96),
     placeName: cleanText(value.placeName, 120),
     unit: cleanToken(value.unit, 16),
+    ...(Number.isInteger(value.choiceImpact) ? { choiceImpact: value.choiceImpact } : {}),
     nativePlaceWatch: value.nativePlaceWatch === true,
     timezone: validTimeZone(value.timezone) ? value.timezone : "",
     title: cleanText(value.title, 120),

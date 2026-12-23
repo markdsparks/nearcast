@@ -62,6 +62,36 @@ assert.equal(result._nearcastForecast.nearbyApplied, true);
 assert.ok(requests.filter(url => url.hostname === "api.open-meteo.com").every(url => !url.searchParams.has("forecast_hours")), "calibration sees complete civil days");
 assert.equal(requests[0].searchParams.get("precipitation_unit"), "mm");
 
+assert.ok(requests[0].searchParams.get("hourly").split(",").includes("snowfall"));
+const snowGuidance = () => ({
+  ...guidance(), timezone: base().timezone,
+  hourly_units: { snowfall_gfs_seamless: "cm", snowfall_gem_seamless: "cm", snowfall_icon_seamless: "mm" },
+  hourly: { ...guidance().hourly, snowfall_gfs_seamless: time.map((_, i) => [0, null, 0.2, -2, 120, "3"][i] ?? null),
+    snowfall_gem_seamless: time.map(() => 0.7), snowfall_icon_seamless: time.map(() => 7) }
+});
+function withGuidance(respond) {
+  return buildSharedForecast({ ...options, fetcher: async input => {
+    const params = new URL(input).searchParams;
+    return params.has("models") ? respond(params) : fetcher(input);
+  } });
+}
+const snow = await withGuidance(params => {
+  assert.equal(params.get("hourly"), "temperature_2m,snowfall");
+  assert.equal(params.get("precipitation_unit"), "mm");
+  return Response.json(snowGuidance());
+});
+assert.deepEqual(snow.hourly.snowfall_gfs.slice(0, 6), [0, null, 0.2, null, null, null]);
+assert.equal(snow.hourly_units.snowfall_gem, "cm");
+assert.equal(snow.hourly.snowfall_icon, undefined, "unverified units must remain absent");
+const shifted = snowGuidance();
+shifted.hourly.time = time.slice().reverse();
+const misaligned = await withGuidance(() => Response.json(shifted));
+assert.equal(misaligned.hourly.snowfall_gem, undefined, "never compare different time grids");
+const withoutSnow = await withGuidance(params => params.get("hourly").includes("snowfall")
+  ? new Response("unsupported", {status: 400}) : Response.json(guidance()));
+assert.equal(withoutSnow._nearcastForecast.sources.temperature, "ready");
+assert.equal(withoutSnow.hourly.snowfall_gfs, undefined);
+
 const unavailable = async input => new URL(input).hostname === "api.open-meteo.com" && !new URL(input).searchParams.has("models")
   ? Response.json(base()) : new Response("unavailable", { status: 503 });
 const fallback = await buildSharedForecast({ ...options, fetcher: unavailable, observationsLoader: async () => { throw new Error("offline"); } });

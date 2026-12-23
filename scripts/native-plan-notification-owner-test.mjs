@@ -62,6 +62,14 @@ try {
   const stored = rows.get(nativeKey);
   assert.equal(stored.client.owner, "native-v1");
   assert.equal(stored.plans[0].timezone, "America/Los_Angeles", "plan timezone survives a different device timezone");
+  assert.equal(config.nativeTimeChoiceVersion, 1);
+  const choice = { ...plan, startRange: { earliest: 14, latest: 16 } };
+  assert.equal((await register({ nativeChannel, client, plans: [choice] })).body.timeChoiceVersion, 1);
+  assert.deepEqual(rows.get(nativeKey).plans[0].startRange, choice.startRange);
+  for (const range of [{ earliest: 16, latest: 17 }, { earliest: 14, latest: 23 }, { earliest: null, latest: 16 }]) {
+    assert.equal((await register({ nativeChannel, client, plans: [{ ...plan, startRange: range }] })).status, 400);
+    assert.deepEqual(rows.get(nativeKey).plans[0].startRange, choice.startRange);
+  }
   const notificationPolicy = { quietStart: 21, quietEnd: 8, minimumIntervalMinutes: 360 };
   const policyRegistration = await register({ nativeChannel, client: { ...client, notificationPolicy }, plans: [plan] });
   assert.equal(policyRegistration.body.notificationPolicyVersion, 1, "receipt acknowledges delivery policy support");

@@ -75,6 +75,26 @@ async function nwsEvidence(latitude, longitude, unit, fetcher, nowMs) {
     hourlyAvailable: Boolean(hourly), dailyAvailable: Boolean(daily) };
 }
 
+// Keep the provider's interval end labels. Models must share the complete
+// primary time grid, including the local timezone and daylight-saving folds.
+function addSnowfallGuidance(data, models) {
+  const stamps = data.hourly.time;
+  if (!models || models.timezone !== data.timezone ||
+      !Number.isFinite(data.utc_offset_seconds) || models.utc_offset_seconds !== data.utc_offset_seconds ||
+      !Array.isArray(models.hourly?.time) || models.hourly.time.length !== stamps.length ||
+      !stamps.every((stamp, index) => typeof stamp === "string" && stamp === models.hourly.time[index])) return;
+  for (const {id, suffix} of shared.FORECAST_MODELS) {
+    const column = "snowfall_" + suffix;
+    const amounts = models.hourly[column];
+    if (!Array.isArray(amounts) || amounts.length !== stamps.length || models.hourly_units?.[column] !== "cm") continue;
+    const values = amounts.map(v => Number.isFinite(v) && v >= 0 && v <= 100 ? v : null);
+    if (!values.some(v => v !== null)) continue;
+    data.hourly["snowfall_" + id] = values;
+    data.hourly_units ??= {};
+    data.hourly_units["snowfall_" + id] = "cm";
+  }
+}
+
 export async function buildSharedForecast({ latitude, longitude, unit, precipitationUnit, fetcher = fetch, observationsLoader, nowMs = Date.now(), sky = false }) {
   const params = shared.buildForecastParams({ latitude, longitude, unit, precipitationUnit });
   const guidanceParams = new URLSearchParams({
@@ -95,7 +115,17 @@ export async function buildSharedForecast({ latitude, longitude, unit, precipita
       throw error;
     });
   const infrared = sky ? infraredTile(latitude, longitude, nowMs, fetcher).catch(() => null) : null;
-  const guidance = optionalWithin(json(`https://api.open-meteo.com/v1/forecast?${guidanceParams}`, fetcher));
+  const temperaturesOnly = guidanceParams.toString();
+  const includeSnow = precipitationUnit === "mm";
+  if (includeSnow) {
+    guidanceParams.set("hourly", "temperature_2m,snowfall");
+    guidanceParams.set("precipitation_unit", "mm");
+  }
+  const fetchGuidance = query => json("https://api.open-meteo.com/v1/forecast?" + query, fetcher);
+  const guidance = optionalWithin(fetchGuidance(guidanceParams).catch(error => {
+    if (includeSnow && /^forecast-provider-(400|422)$/.test(error.message)) return fetchGuidance(temperaturesOnly);
+    throw error;
+  }));
   const nws = optionalWithin(nwsEvidence(latitude, longitude, unit, fetcher, nowMs));
   const observations = observationsLoader
     ? optionalWithin(Promise.resolve().then(() => observationsLoader(latitude, longitude)))
@@ -104,6 +134,7 @@ export async function buildSharedForecast({ latitude, longitude, unit, precipita
   if (!data?.current || !Array.isArray(data?.hourly?.time) || !Array.isArray(data?.daily?.time) || !data?.timezone) {
     throw new Error("forecast-provider-invalid");
   }
+  if (includeSnow) addSnowfallGuidance(data, guidanceJson);
   const baseline = shared.temperatureBaseline(data);
   const temperatureGuidance = guidanceJson ? shared.normalizeTemperatureGuidance(guidanceJson, { fetchedAtMs: nowMs }) : null;
   const rawCurrent = { ...data.current };
