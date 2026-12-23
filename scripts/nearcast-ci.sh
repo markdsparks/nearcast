@@ -70,6 +70,8 @@ run_portable_checks() {
     map-radar-experience-smoke.mjs \
     radar-capability-smoke.mjs \
     live-activity-smoke.mjs \
+    live-arrival-smoke.mjs \
+    live-follow-smoke.mjs \
     radar-generation-consumer-smoke.mjs \
     radar-generation-plan-queue-smoke.mjs \
     raw-map-runtime-smoke.mjs \

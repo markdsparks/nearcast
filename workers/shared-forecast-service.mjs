@@ -186,6 +186,9 @@ export async function handleSharedForecastRequest(request, env = {}, ctx = {}, d
   cacheUrl.search = new URLSearchParams({ lat: latitude.toFixed(3), lon: longitude.toFixed(3), unit, precipitation_unit: precipitationUnit }).toString();
   const sky = url.searchParams.get("sky") === "3";
   if (sky) cacheUrl.searchParams.set("sky", "3");
+  // An internal Live Activity request omits the optional station lookup.
+  // Never serve this stripped response in place of an enriched app forecast.
+  if (dependencies.arrivalOnly === true) cacheUrl.searchParams.set("scope", "arrival");
   const key = cacheUrl.toString();
   const cache = dependencies.cache ?? globalThis.caches?.default;
   const cached = cache ? await cache.match(new Request(key)) : null;

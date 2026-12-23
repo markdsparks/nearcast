@@ -6,6 +6,7 @@ import {
 import "../weather-truth.js";
 import { handleSharedForecastRequest } from "./shared-forecast-service.mjs";
 import { pulsePlaceReview, pulsePlanReview } from "./nearcast-pulse.mjs";
+import { liveFollowService } from "./live-follow.mjs";
 import { stationSky } from "./sky-evidence.mjs";
 
 const {
@@ -210,6 +211,9 @@ export default {
     if (url.pathname === PRODUCT_EVENTS_ENDPOINT_PATH) {
       return handleProductEventsRequest(request, env);
     }
+    if (url.pathname.startsWith("/api/live-activities/v2/")) {
+      return nativeLiveFollow(env).handle(request);
+    }
     if (url.pathname === LIVE_ACTIVITY_REGISTER_ENDPOINT_PATH) {
       return handleLiveActivityRegisterRequest(request, env);
     }
@@ -243,6 +247,9 @@ export default {
   },
   async scheduled(event, env = {}, ctx = {}) {
     ctx.waitUntil(evaluateLiveActivities(env, { reason: "scheduled" }));
+    // Explicit false drains sessions without sending. Unconfigured
+    // deployments do not run another evaluator.
+    if (env.ENABLE_LIVE_ACTIVITY_V2 != null) ctx.waitUntil(nativeLiveFollow(env).evaluate());
     if (planWatchScheduledEvaluatorEnabled(env)) {
       ctx.waitUntil(runScheduledPlanWatchEvaluations(env, {
         includeStandard: true
@@ -250,6 +257,19 @@ export default {
     }
   }
 };
+
+export function nativeLiveFollow(env, { forecast } = {}) {
+  return liveFollowService(env, {
+    prefix: cleanStoragePrefix(env?.[PLAN_WATCH_R2_PREFIX_ENV] || DEFAULT_PLAN_WATCH_R2_PREFIX),
+    configured: planWatchApnsConfigured(env) && configuredPlanWatchApnsBundleId(env) === "app.nearcast.ios"
+      && !!env.PLAN_WATCH_REGISTRATION_RATE_LIMITER?.limit && !!env.PLAN_WATCH_REGISTRATION_GLOBAL_RATE_LIMITER?.limit,
+    keyHash: sha256Hex,
+    admit: request => planWatchRegistrationAdmission(request, null, env),
+    send: (record, event, state, activityId) => sendLiveActivityApns(
+      { ...record, activityId, environment: "production", bundleId: "app.nearcast.ios" }, event, state, env),
+    forecast
+  });
+}
 
 export async function handleLiveActivityRegisterRequest(request, env = {}) {
   if (request.method === "OPTIONS") return jsonResponse({}, { status: 204 });
@@ -2473,6 +2493,10 @@ async function sendLiveActivityApns(record, event, state, env = {}) {
   const jwt = await planWatchApnsJwt(env);
   const host = record.environment === "development" ? "https://api.sandbox.push.apple.com" : "https://api.push.apple.com";
   const bundleId = record.bundleId || configuredPlanWatchApnsBundleId(env);
+  const now = Math.floor(Date.now() / 1000);
+  const follow = record.version === 2;
+  const expiration = follow && event === "update" ? Math.min(now + 300, state.expiresAtEpoch) : now + 15 * 60;
+  if (expiration <= now) return { ok: false, status: 0, body: "forecast-expired" };
   return planWatchFetchWithRetry(`${host}/3/device/${record.token}`, {
     method: "POST",
     headers: {
@@ -2481,15 +2505,16 @@ async function sendLiveActivityApns(record, event, state, env = {}) {
       "apns-push-type": "liveactivity",
       "apns-priority": event === "end" ? "10" : "5",
       "apns-collapse-id": cleanToken(record.activityId || "nearcast-live-activity", 64),
-      "apns-expiration": String(Math.floor(Date.now() / 1000) + 15 * 60),
+      "apns-expiration": String(expiration),
       "content-type": "application/json"
     },
     body: JSON.stringify({
       aps: {
-        timestamp: Math.floor(Date.now() / 1000),
+        timestamp: now,
         event,
         "content-state": state,
-        ...(event === "end" ? { "dismissal-date": Math.floor(Date.now() / 1000) + 10 * 60 } : {})
+        ...(follow && event === "update" ? { "stale-date": state.expiresAtEpoch } : {}),
+        ...(event === "end" ? { "dismissal-date": follow ? now - 1 : now + 10 * 60 } : {})
       }
     })
   }, env);
