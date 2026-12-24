@@ -195,7 +195,9 @@ export async function handleSharedForecastRequest(request, env = {}, ctx = {}, d
   if (cached) return cached;
   const limiter = env.FORECAST_RATE_LIMITER;
   if (limiter?.limit) {
-    const result = await limiter.limit({ key: request.headers.get("CF-Connecting-IP") || "anonymous" });
+    // Internal schedules share cached forecasts but have independent budgets.
+    const key = dependencies.weatherWatch === true ? "weather-watch" : request.headers.get("CF-Connecting-IP") || "anonymous";
+    const result = await limiter.limit({ key });
     if (!result.success) return response({ error: "forecast-rate-limited" }, 429);
   }
   try {

@@ -72,6 +72,7 @@ run_portable_checks() {
     live-activity-smoke.mjs \
     live-arrival-smoke.mjs \
     live-follow-smoke.mjs \
+    weather-watches-smoke.mjs \
     radar-generation-consumer-smoke.mjs \
     radar-generation-plan-queue-smoke.mjs \
     raw-map-runtime-smoke.mjs \
